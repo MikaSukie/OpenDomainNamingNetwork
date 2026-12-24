@@ -1,0 +1,1 @@
+./rosaline odnn.ros -o odnn.ll && clang odnn.ll -o main && time sudo ./odnn

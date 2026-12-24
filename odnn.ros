@@ -1,0 +1,457 @@
+bool mac;
+u8[32] upstreams;
+i32 count;
+u8[65535] reply;
+
+struct TimeVal { i64 sec; i64 usec; }
+nomd i32 SLOTS = 2048;
+nomd i32 CACHE_MAX = 1232;
+
+struct PollFd { i32 fd; i16 events; i16 revents; }
+struct Entry { u8[300] key; i32 klen; u8[1232] reply; i32 len; i64 stored; i64 ttl; }
+
+Entry[SLOTS] cache;
+
+nomd u32 MAGIC = 0x4F444E31;
+nomd i32 FLUSH_SECS = 30;
+i32 cacheFd;
+bool dirty;
+
+safe extern socket(i32 domain, i32 kind, i32 proto) i32;
+safe extern bind(i32 fd, u8* addr, u32 len) i32;
+safe extern connect(i32 fd, u8* addr, u32 len) i32;
+safe extern send(i32 fd, u8* buf, usize n, i32 flags) isize;
+safe extern recv(i32 fd, u8* buf, usize n, i32 flags) isize;
+safe extern recvfrom(i32 fd, u8* buf, usize n, i32 flags, u8* from, u32* fromlen) isize;
+safe extern sendto(i32 fd, u8* buf, usize n, i32 flags, u8* to, u32 tolen) isize;
+safe extern poll(PollFd* fds, u64 n, i32 ms) i32;
+safe extern close(i32 fd) i32;
+safe extern time(i64* out) i64;
+safe extern dprintf(i32 fd, str fmt,) i32;
+safe extern gettimeofday(TimeVal* tv, void* tz) i32;
+safe extern perror(str msg) void;
+safe extern listen(i32 fd, i32 backlog) i32;
+safe extern accept(i32 fd, u8* addr, u32* len) i32;
+safe extern setsockopt(i32 fd, i32 level, i32 name, i32* val, u32 len) i32;
+safe extern fcntl(i32 fd, i32 cmd,) i32;
+safe extern signal(i32 sig, void* handler) void*;
+safe extern access(str path, i32 mode) i32;
+safe extern inet_pton(i32 family, str text, u8* out) i32;
+safe extern atoi(str text) i32;
+safe extern geteuid() u32;
+safe extern setgroups(i32 n, u32* list) i32;
+safe extern setgid(u32 id) i32;
+safe extern setuid(u32 id) i32;
+safe extern open(str path, i32 flags,) i32;
+safe extern pread(i32 fd, void* buf, usize n, i64 off) isize;
+safe extern pwrite(i32 fd, void* buf, usize n, i64 off) isize;
+
+sockAddr(u8* sa, u8 a, u8 b, u8 c, u8 d, i32 port) void {
+    dint {
+        i32 i = 0;
+        while i < 16 { sa[i] = 0; i += 1; }
+        if mac { sa[0] = 16; sa[1] = 2; } else { sa[0] = 2; }
+        sa[2] = (u8)(port >> 8);
+        sa[3] = (u8)(port & 255);
+        sa[4] = a; sa[5] = b; sa[6] = c; sa[7] = d;
+    }
+}
+
+be16(u8* p) i32 {
+    dint { return ((i32)p[0] << 8) | (i32)p[1]; }
+}
+
+skipName(u8* m, i32 len, i32 off) i32 {
+    dint {
+        while off < len {
+            i32 l = (i32)m[off];
+            if l == 0 { return off + 1; }
+            if (l & 192) == 192 { return off + 2 <= len ? off + 2 : -1; }
+            if l > 63 { return -1; }
+            off += l + 1;
+        }
+    }
+    return -1;
+}
+
+walkTtls(u8* m, i32 len, i32 off, i64 age, bool stale) i64 {
+    i64 min = -1;
+    dint {
+        i32 records = be16(m + 6) + be16(m + 8) + be16(m + 10);
+        while records > 0 {
+            off = skipName(m, len, off);
+            if off < 0 || off + 10 > len { return -1; }
+            i32 kind = be16(m + off);
+            i64 ttl = ((i64)be16(m + off + 4) << 16) | (i64)be16(m + off + 6);
+            i32 rdlen = be16(m + off + 8);
+            if kind != 41 {
+                if min < 0 || ttl < min { min = ttl; }
+                if age >= 0 {
+                    i64 left = ttl > age ? ttl - age : 0;
+                    if stale { left = 30; }
+                    m[off + 4] = (u8)(left >> 24);
+                    m[off + 5] = (u8)(left >> 16);
+                    m[off + 6] = (u8)(left >> 8);
+                    m[off + 7] = (u8)left;
+                }
+            }
+            off += 10 + rdlen;
+            if off > len { return -1; }
+            records -= 1;
+        }
+    }
+    return min;
+}
+
+makeKey(u8* q, i32 len, i32 qend, u8* key) i32 {
+    i32 n = qend - 12;
+    if n > 260 { return 0; }
+    dint {
+        i32 i = 0;
+        while i < n {
+            u8 c = q[12 + i];
+            if i < n - 4 && c >= 'A' && c <= 'Z' { c = (u8)((i32)c + 32); }
+            key[i] = c;
+            i += 1;
+        }
+        key[n] = q[2];
+        key[n + 1] = q[3];
+        u8 edns = 0;
+        if be16(q + 10) > 0 {
+            edns = 1;
+            if qend + 11 <= len && ((i32)q[qend + 7] & 128) != 0 { edns = 2; }
+        }
+        key[n + 2] = edns;
+    }
+    return n + 3;
+}
+
+now() i64 {
+    dint { return time((i64*)(void*)0); }
+    return 0;
+}
+
+millis() i64 {
+    dint {
+        TimeVal t;
+        gettimeofday(&t, (void*)0);
+        return t.sec * 1000 + (t.usec & 4294967295) / 1000;
+    }
+    return 0;
+}
+
+ready(i32 fd, i16 events, i32 ms) bool {
+    dint {
+        PollFd p = PollFd { fd: fd; events: events; };
+        return poll(&p, 1, ms) == 1;
+    }
+    return false;
+}
+
+readFull(i32 fd, u8* buf, i32 n, i64 deadline) bool {
+    dint {
+        i32 have = 0;
+        while have < n {
+            if now() > deadline || !ready(fd, 1, 1000) { return false; }
+            i32 got = (i32)recv(fd, buf + have, (usize)(n - have), 0);
+            if got <= 0 { return false; }
+            have += got;
+        }
+    }
+    return true;
+}
+
+readMessage(i32 fd, u8* buf, i32 max, i64 deadline) i32 {
+    dint {
+        u8[2] head;
+        if !readFull(fd, &head[0], 2, deadline) { return -1; }
+        i32 n = be16(&head[0]);
+        if n > max || !readFull(fd, buf, n, deadline) { return -1; }
+        return n;
+    }
+    return -1;
+}
+
+sendMessage(i32 fd, u8* buf, i32 n) bool {
+    dint {
+        u8[2] head;
+        head[0] = (u8)(n >> 8);
+        head[1] = (u8)(n & 255);
+        return send(fd, &head[0], 2, 0) == 2 && send(fd, buf, (usize)n, 0) == (isize)n;
+    }
+    return false;
+}
+
+ask(u8* ip, u8* q, i32 n, i32 qend, u8* r, bool tcp) i32 {
+    i32 got = -1;
+    dint {
+        u8[16] sa;
+        sockAddr(&sa[0], ip[0], ip[1], ip[2], ip[3], 53);
+        i32 fd = socket(2, tcp ? 1 : 2, 0);
+        if fd < 0 { return -1; }
+        if tcp {
+            fcntl(fd, 4, mac ? 4 : 2048);
+            connect(fd, &sa[0], 16);
+            if ready(fd, 4, 1500) && sendMessage(fd, q, n) {
+                got = readMessage(fd, r, 65535, now() + 3);
+            }
+        } else if connect(fd, &sa[0], 16) == 0 && send(fd, q, (usize)n, 0) == (isize)n {
+            if ready(fd, 1, 1500) { got = (i32)recv(fd, r, 65535, 0); }
+        }
+        if got < 0 {
+            dprintf(2, "  upstream %d.%d.%d.%d (%s) gave no reply\n", (i32)ip[0], (i32)ip[1], (i32)ip[2], (i32)ip[3], tcp ? "tcp" : "udp");
+            perror("  last system error");
+        }
+        close(fd);
+        if got < qend || r[0] != q[0] || r[1] != q[1] || ((i32)r[2] & 128) == 0 { return -1; }
+        i32 i = 12;
+        while i < qend {
+            if r[i] != q[i] { return -1; }
+            i += 1;
+        }
+    }
+    return got;
+}
+
+usable(u8* r, i32 n) bool {
+    if n < 0 { return false; }
+    dint {
+        i32 rcode = (i32)r[3] & 15;
+        return rcode == 0 || rcode == 3;
+    }
+    return false;
+}
+
+fail(u8* q, i32 len, u8 rcode) i32 {
+    dint {
+        q[2] = (u8)(((i32)q[2] & 121) | 128);
+        q[3] = (u8)(128 | (i32)rcode);
+        if len == 12 { q[4] = 0; q[5] = 0; }
+        i32 i = 6;
+        while i < 12 { q[i] = 0; i += 1; }
+    }
+    return len;
+}
+
+resolve(u8* q, i32 n, u8* out, bool tcp) i32 {
+    dint {
+        if ((i32)q[2] & 120) != 0 || be16(q + 4) != 1 { n = fail(q, 12, 4); memcpy(out, q, (i64)(n)); return n; }
+        i32 qend = skipName(q, n, 12) + 4;
+        if qend < 17 || qend > n { n = fail(q, 12, 1); memcpy(out, q, (i64)(n)); return n; }
+
+        u8[300] key;
+        i32 klen = makeKey(q, n, qend, &key[0]);
+        u32 hash = 0;
+        i32 i = 0;
+        while i < klen { hash = hash * 31 + (u32)key[i]; i += 1; }
+        i32 slot = (i32)(hash % (u32)SLOTS);
+
+        bool hit = klen > 0 && cache[slot].klen == klen;
+        i = 0;
+        while hit && i < klen {
+            if cache[slot].key[i] != key[i] { hit = false; }
+            i += 1;
+        }
+        i32 limit = 512;
+        if be16(q + 10) > 0 && qend + 11 <= n && be16(q + qend + 3) > 512 { limit = be16(q + qend + 3); }
+        if hit && !tcp && cache[slot].len > limit { hit = false; }
+
+        i64 age = hit ? time((i64*)(void*)0) - cache[slot].stored : 0;
+        bool fresh = hit && age < cache[slot].ttl;
+
+        if !fresh {
+            i32 got = -1;
+            i = 0;
+            while i < count && !usable(out, got) {
+                got = ask(&upstreams[i * 4], q, n, qend, out, tcp);
+                if got >= 0 && !usable(out, got) { dprintf(2, "  upstream refused, rcode %d\n", (i32)out[3] & 15); }
+                i += 1;
+            }
+            if usable(out, got) {
+                i64 ttl = walkTtls(out, got, qend, -1, false);
+                if (i32)out[3] % 16 == 3 && ttl > 60 { ttl = 60; }
+                if ttl > 86400 { ttl = 86400; }
+                if klen > 0 && got <= CACHE_MAX && ((i32)out[2] & 2) == 0 && ttl > 0 {
+                    memcpy(&cache[slot].key[0], &key[0], (i64)(klen));
+                    memcpy(&cache[slot].reply[0], out, (i64)(got));
+                    cache[slot].klen = klen;
+                    cache[slot].len = got;
+                    cache[slot].ttl = ttl;
+                    cache[slot].stored = time((i64*)(void*)0);
+                    dirty = true;
+                }
+                return got;
+            }
+            if !hit { n = fail(q, qend, 2); memcpy(out, q, (i64)(n)); return n; }
+        }
+
+        i32 len = cache[slot].len;
+        memcpy(out, &cache[slot].reply[0], (i64)(len));
+        walkTtls(out, len, qend, age, !fresh);
+        memcpy(out, q, (i64)(2));
+        memcpy(out + 12, q + 12, (i64)(qend - 12));
+        return len;
+    }
+    return 0;
+}
+
+openCache(str path) void {
+    dint {
+        i32 flags = mac ? 2 | 512 | 256 : 2 | 64 | 131072;
+        cacheFd = open(path, flags, 384);
+        if cacheFd < 0 { perror("odnn: no cache file, memory only"); }
+    }
+}
+
+loadCache() void {
+    dint {
+        if cacheFd < 0 { return; }
+        u32[4] head;
+        usize size = (usize)sizeof(Entry) * (usize)SLOTS;
+        if pread(cacheFd, &head[0], 16, 0) != 16 { return; }
+        if head[0] != MAGIC || head[1] != (u32)sizeof(Entry) || head[2] != (u32)SLOTS { return; }
+        bool whole = pread(cacheFd, &cache[0], size, 16) == (isize)size;
+        i64 t = now();
+        i32 loaded = 0;
+        i32 i = 0;
+        while i < SLOTS {
+            i32 k = cache[i].klen;
+            bool ok = whole && k > 3 && k <= 263 && cache[i].len >= k + 9 && cache[i].len <= CACHE_MAX
+                && cache[i].ttl > 0 && cache[i].ttl <= 86400 && cache[i].stored <= t + 60;
+            if ok { loaded += 1; } else { cache[i].klen = 0; }
+            i += 1;
+        }
+        dprintf(2, "odnn loaded %d cached answers\n", loaded);
+    }
+}
+
+saveCache() void {
+    dint {
+        if cacheFd < 0 { return; }
+        u32[4] head;
+        head[0] = 0; head[1] = (u32)sizeof(Entry); head[2] = (u32)SLOTS; head[3] = 0;
+        usize size = (usize)sizeof(Entry) * (usize)SLOTS;
+        bool ok = pwrite(cacheFd, &head[0], 16, 0) == 16
+            && pwrite(cacheFd, &cache[0], size, 16) == (isize)size;
+        head[0] = MAGIC;
+        if ok && pwrite(cacheFd, &head[0], 16, 0) == 16 { dirty = false; }
+        else { perror("odnn: cache save failed"); }
+    }
+}
+
+logQuery(u8* q, i32 n, bool tcp) void {
+    u8[256] name;
+    i32 used = 0;
+    dint {
+        i32 off = 12;
+        while off < n && q[off] != 0 && (i32)q[off] < 64 {
+            i32 l = (i32)q[off];
+            off += 1;
+            while l > 0 && off < n && used < 254 {
+                i32 c = (i32)q[off];
+                name[used] = c > 32 && c < 127 ? q[off] : (u8)63;
+                used += 1; off += 1; l -= 1;
+            }
+            if used < 254 { name[used] = '.'; used += 1; }
+        }
+        i32 kind = off + 3 <= n ? be16(q + off + 1) : 0;
+        dprintf(2, "query %s type %d (%s)\n", &name[0], kind, tcp ? "tcp" : "udp");
+    }
+}
+
+logReply(u8* r, i32 len, i64 start) void {
+    dint { dprintf(2, "  replied: rcode %d, %d bytes, %lld ms\n", (i32)r[3] & 15, len, millis() - start); }
+}
+
+dropRoot() bool {
+    if geteuid() != 0 { return true; }
+    u32 nobody = 65534;
+    if mac { nobody = 0; nobody = nobody - 2; }
+    dint {
+        return setgroups(0, (u32*)(void*)0) == 0 && setgid(nobody) == 0 && setuid(nobody) == 0;
+    }
+    return false;
+}
+
+listener(i32 kind, i32 port) i32 {
+    dint {
+        u8[16] local;
+        sockAddr(&local[0], 127, 0, 0, 1, port);
+        i32 fd = socket(2, kind, 0);
+        i32 on = 1;
+        setsockopt(fd, mac ? 65535 : 1, mac ? 4 : 2, &on, 4);
+        if fd < 0 || bind(fd, &local[0], 16) != 0 { return -1; }
+        if kind == 1 && listen(fd, 64) != 0 { return -1; }
+        return fd;
+    }
+    return -1;
+}
+
+addUpstream(str text) bool {
+    dint {
+        if count >= 8 || inet_pton(2, text, &upstreams[count * 4]) != 1 { return false; }
+        if upstreams[count * 4] == 127 { return false; }
+    }
+    count += 1;
+    return true;
+}
+
+main(i32 argc, str* argv) i32 {
+    dint {
+        mac = access("/System/Library/CoreServices", 0) == 0;
+        signal(13, (void*)1);
+        i32 port = argc > 1 ? atoi(argv[1]) : 8053;
+        if port < 1 || port > 65535 { dprintf(2, "bad port\n"); return 1; }
+        i32 i = 2;
+        while i < argc {
+            if !addUpstream(argv[i]) { dprintf(2, "bad upstream: %s\n", argv[i]); return 1; }
+            i += 1;
+        }
+        if count == 0 { addUpstream("1.1.1.1"); addUpstream("1.0.0.1"); }
+
+        PollFd[2] fds;
+        fds[0] = PollFd { fd: listener(2, port); events: 1; };
+        fds[1] = PollFd { fd: listener(1, port); events: 1; };
+        if fds[0].fd < 0 || fds[1].fd < 0 { perror("odnn: cannot listen"); return 1; }
+        openCache("odnn.cache");
+        if !dropRoot() { perror("odnn: cannot drop root"); return 1; }
+
+        dprintf(2, "odnn listening on 127.0.0.1:%d (%s), %d upstreams\n", port, mac ? "macOS" : "Linux", count);
+
+        loadCache();
+        i64 saved = now();
+
+        u8[4096] q;
+        u8[16] peer;
+        while true {
+            if dirty && now() - saved >= FLUSH_SECS { saveCache(); saved = now(); }
+            if poll(&fds[0], 2, 5000) < 1 { continue; }
+            if ((i32)fds[0].revents & 1) != 0 {
+                u32 plen = 16;
+                i32 n = (i32)recvfrom(fds[0].fd, &q[0], 4096, 0, &peer[0], &plen);
+                if n >= 12 && ((i32)q[2] & 128) == 0 {
+                    logQuery(&q[0], n, false);
+                    i64 start = millis();
+                    i32 len = resolve(&q[0], n, &reply[0], false);
+                    if sendto(fds[0].fd, &reply[0], (usize)len, 0, &peer[0], plen) != (isize)len { perror("  sendto"); }
+                    logReply(&reply[0], len, start);
+                }
+            }
+            if ((i32)fds[1].revents & 1) != 0 {
+                i32 c = accept(fds[1].fd, (u8*)(void*)0, (u32*)(void*)0);
+                if c >= 0 {
+                    i32 n = readMessage(c, &q[0], 4096, now() + 2);
+                    if n >= 12 && ((i32)q[2] & 128) == 0 {
+                        logQuery(&q[0], n, true);
+                        i64 start = millis();
+                        i32 len = resolve(&q[0], n, &reply[0], true);
+                        sendMessage(c, &reply[0], len);
+                        logReply(&reply[0], len, start);
+                    }
+                    close(c);
+                }
+            }
+        }
+    }
+    return 0;
+}
