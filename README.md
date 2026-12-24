@@ -6,3 +6,5 @@ Local DNS which caches results by asking a selected DNS server ONCE and caching 
 The compiler for this is also located in:</br>
 https://git.mldkyt.com/MikaSukie/Rosaline</br>
 https://github.com/MikaSukie/Rosaline</br>
+</br>
+When running on MacOS sudo ./odnn 53 (specifically port 53. Don't ask me why I know 😭)
