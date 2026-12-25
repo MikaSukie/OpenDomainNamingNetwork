@@ -2,7 +2,7 @@
 Local DNS which caches results by asking a selected DNS server ONCE and caching the result until stale.
 </br>
 (I created this since Belgium, the country I currently reside in decided kicking 1.1.1.1 out was a great idea 💀)</br>
-<a>https://blog.cloudflare.com/1111-withdrawal-from-belgium/</a>
+<a>https://blog.cloudflare.com/1111-withdrawal-from-belgium/</a></br>
 The compiler for this is also located in:</br>
 https://git.mldkyt.com/MikaSukie/Rosaline</br>
 https://github.com/MikaSukie/Rosaline</br>
