@@ -7,4 +7,5 @@ The compiler for this is also located in:</br>
 https://git.mldkyt.com/MikaSukie/Rosaline</br>
 https://github.com/MikaSukie/Rosaline</br>
 </br>
-When running on MacOS sudo ./odnn 53 (specifically port 53. Don't ask me why I know 😭)
+When running on MacOS sudo ./odnn 53 (specifically port 53. Don't ask me why I know 😭)<br>
+<a>https://mikaodnn.ngrok.dev/<a> is where I am currently self hosting this version of the odnn (DNS over Https)
