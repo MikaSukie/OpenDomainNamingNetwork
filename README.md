@@ -8,4 +8,6 @@ https://git.mldkyt.com/MikaSukie/Rosaline</br>
 https://github.com/MikaSukie/Rosaline</br>
 </br>
 When running on MacOS sudo ./odnn 53 (specifically port 53. Don't ask me why I know 😭)<br>
-<a>https://mikaodnn.ngrok.dev/<a> is where I am currently self hosting this version of the odnn (DNS over Https)
+<a>https://mikaodnn.ngrok.dev/<a> is where I am currently self hosting this version of the odnn (DNS over Https)<br>
+
+<bold>(I am limited to 20k requests a second so PLEASE. Do not oversaturate the server.) </bold>
